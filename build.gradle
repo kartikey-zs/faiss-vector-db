@@ -1,0 +1,328 @@
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+    id 'com.github.johnrengelman.shadow' version '7.1.2' apply false
+}
+
+group = 'io.github.faiss'
+version = '1.0.0'
+
+repositories {
+    mavenCentral()
+    maven {
+        url 'https://www.gridgainsystems.com/nexus/content/repositories/external'
+        name 'GridGain External Repository'
+    }
+}
+
+// GridGain version
+def gridgainVersion = '9.1.12'
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_11
+    targetCompatibility = JavaVersion.VERSION_11
+    withJavadocJar()
+    withSourcesJar()
+}
+
+dependencies {
+    // GridGain Client
+    implementation "org.gridgain:ignite-client:${gridgainVersion}"
+    // Logging
+    implementation 'org.slf4j:slf4j-api:2.0.9'
+    runtimeOnly 'ch.qos.logback:logback-classic:1.4.11'
+
+    // Metrics (optional)
+    implementation 'io.micrometer:micrometer-core:1.11.5'
+
+    // Apache Commons
+    implementation 'org.apache.commons:commons-lang3:3.13.0'
+
+    // Testing
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.0'
+    testImplementation 'org.junit.jupiter:junit-jupiter-api:5.10.0'
+    testImplementation 'org.junit.jupiter:junit-jupiter-engine:5.10.0'
+    testImplementation 'org.assertj:assertj-core:3.24.2'
+    testImplementation 'org.mockito:mockito-core:5.5.0'
+    testImplementation 'org.mockito:mockito-junit-jupiter:5.5.0'
+
+    // Benchmarking
+    testImplementation 'org.openjdk.jmh:jmh-core:1.37'
+    testAnnotationProcessor 'org.openjdk.jmh:jmh-generator-annprocess:1.37'
+}
+
+// Native library compilation task
+task compileNative(type: Exec) {
+    description 'Compile native FAISS JNI library using CMake'
+
+    // Create build directory
+    doFirst {
+        file('build/native').mkdirs()
+    }
+
+    // Configure with CMake
+    workingDir 'build/native'
+    commandLine 'cmake', '../..'
+
+    // Build
+    doLast {
+        exec {
+            workingDir 'build/native'
+            commandLine 'cmake', '--build', '.', '--parallel'
+        }
+    }
+}
+
+// Generate JNI headers from Java classes
+task generateJNIHeaders(type: Exec) {
+    description 'Generate JNI header files from Java classes'
+    dependsOn classes
+
+    doFirst {
+        file('src/main/cpp/generated').mkdirs()
+    }
+
+    def classPath = sourceSets.main.output.classesDirs.asPath
+    def headerDir = 'src/main/cpp/generated'
+
+    commandLine 'javac', '-h', headerDir, '-d', 'build/classes/java/main',
+                sourceSets.main.java.srcDirs.collect { fileTree(it).files }.flatten()
+                .findAll { it.name.endsWith('.java') }
+}
+
+// Include native library in JAR
+jar {
+    dependsOn compileNative
+
+    // Detect platform and architecture
+    def osName = System.getProperty('os.name').toLowerCase()
+    def osArch = System.getProperty('os.arch').toLowerCase()
+
+    def platformDir
+    def libExtension
+
+    if (osName.contains('win')) {
+        platformDir = 'windows'
+        libExtension = 'faiss_jni.dll'
+    } else if (osName.contains('mac')) {
+        platformDir = 'macos'
+        libExtension = 'libfaiss_jni.dylib'
+    } else {
+        platformDir = 'linux'
+        libExtension = 'libfaiss_jni.so'
+    }
+
+    def archDir = osArch.contains('aarch64') || osArch.contains('arm64') ? 'aarch64' : 'x86_64'
+
+    from('build/native') {
+        include libExtension
+        into "native/${platformDir}/${archDir}"
+    }
+
+    manifest {
+        attributes(
+            'Implementation-Title': project.name,
+            'Implementation-Version': project.version,
+            'Main-Class': 'io.github.faiss.examples.CompleteVectorSearchDemo'
+        )
+    }
+}
+
+test {
+    useJUnitPlatform()
+    dependsOn compileNative
+
+    // Set library path for native libraries
+    systemProperty 'java.library.path', 'build/native'
+
+    // Memory settings
+    jvmArgs '-Xmx4g', '-XX:MaxDirectMemorySize=2g'
+
+    // Test configuration
+    testLogging {
+        events "passed", "skipped", "failed"
+        exceptionFormat "full"
+        showStandardStreams = false
+    }
+
+    // Parallel execution
+    maxParallelForks = Runtime.runtime.availableProcessors().intdiv(2) ?: 1
+}
+
+// Benchmark task
+task benchmark(type: JavaExec) {
+    description 'Run JMH benchmarks'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'org.openjdk.jmh.Main'
+
+    // JMH options
+    args = [
+        '-rf', 'json',
+        '-rff', 'build/reports/benchmarks.json'
+    ]
+}
+
+// Run the complete demo
+task runDemo(type: JavaExec) {
+    description 'Run the complete vector search demonstration'
+    dependsOn compileNative, testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'io.github.faiss.examples.CompleteVectorSearchDemo'
+
+    systemProperty 'java.library.path', 'build/native'
+    jvmArgs '-Xmx4g'
+}
+
+// Run the managed vector store demo with database integration
+task runManagedDemo(type: JavaExec) {
+    description 'Run the managed vector store demo with database integration'
+    dependsOn compileNative, testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'io.github.faiss.examples.ManagedVectorStoreDemo'
+
+    systemProperty 'java.library.path', 'build/native'
+    jvmArgs '-Xmx4g'
+}
+
+// Run the GridGain FAISS benchmark
+task runGridGainBenchmark(type: JavaExec) {
+    description 'Run FAISS benchmark with GridGain as vector source'
+    dependsOn compileNative, testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'io.github.faiss.examples.GridGainFaissBenchmark'
+
+    systemProperty 'java.library.path', 'build/native'
+    jvmArgs '-Xmx4g', '-Xms4g', '-XX:+UseG1GC'
+
+    // Pass properties from command line
+    // Usage: ./gradlew runGridGainBenchmark -PgridgainAddress=host:port -PtableName=vectors
+    if (project.hasProperty('gridgainAddress')) {
+        systemProperty 'gridgainAddress', project.gridgainAddress
+    }
+    if (project.hasProperty('tableName')) {
+        systemProperty 'tableName', project.tableName
+    }
+    if (project.hasProperty('idColumn')) {
+        systemProperty 'idColumn', project.idColumn
+    }
+    if (project.hasProperty('vectorColumn')) {
+        systemProperty 'vectorColumn', project.vectorColumn
+    }
+    if (project.hasProperty('dimension')) {
+        systemProperty 'dimension', project.dimension
+    }
+
+    // Load test data into GridGain
+    task runDataLoader(type: JavaExec) {
+        description 'Load random vectors into GridGain for testing'
+        dependsOn compileNative, testClasses
+        classpath = sourceSets.test.runtimeClasspath
+        mainClass = 'io.github.faiss.examples.GridGainDataLoader'
+
+        systemProperty 'java.library.path', 'build/native'
+        jvmArgs '-Xmx2g'
+
+        // Usage: ./gradlew runDataLoader -PgridgainAddress=host:port -PvectorCount=100000 -Pdimension=128
+        if (project.hasProperty('gridgainAddress')) {
+            systemProperty 'gridgainAddress', project.gridgainAddress
+        }
+        if (project.hasProperty('tableName')) {
+            systemProperty 'tableName', project.tableName
+        }
+        if (project.hasProperty('vectorCount')) {
+            systemProperty 'vectorCount', project.vectorCount
+        }
+        if (project.hasProperty('dimension')) {
+            systemProperty 'dimension', project.dimension
+        }
+        if (project.hasProperty('batchSize')) {
+            systemProperty 'batchSize', project.batchSize
+        }
+    }
+
+    // Run concurrent deletion benchmark (searches during rebuild)
+    task runConcurrentBenchmark(type: JavaExec) {
+        description 'Run concurrent benchmark: search latency during deletion/rebuild'
+        dependsOn compileNative, testClasses
+        classpath = sourceSets.test.runtimeClasspath
+        mainClass = 'io.github.faiss.examples.ConcurrentDeletionBenchmark'
+
+        systemProperty 'java.library.path', 'build/native'
+        jvmArgs '-Xmx4g', '-Xms4g', '-XX:+UseG1GC'
+
+        // Usage: ./gradlew runConcurrentBenchmark -PgridgainAddress=host:port -Pdimension=128
+        if (project.hasProperty('gridgainAddress')) {
+            systemProperty 'gridgainAddress', project.gridgainAddress
+        }
+        if (project.hasProperty('tableName')) {
+            systemProperty 'tableName', project.tableName
+        }
+        if (project.hasProperty('idColumn')) {
+            systemProperty 'idColumn', project.idColumn
+        }
+        if (project.hasProperty('vectorColumn')) {
+            systemProperty 'vectorColumn', project.vectorColumn
+        }
+        if (project.hasProperty('dimension')) {
+            systemProperty 'dimension', project.dimension
+        }
+    }
+}
+
+// Clean native build
+task cleanNative(type: Delete) {
+    delete 'build/native'
+}
+
+clean.dependsOn cleanNative
+
+// Publishing configuration
+publishing {
+    publications {
+        maven(MavenPublication) {
+            from components.java
+
+            pom {
+                name = 'FAISS Java JNI Wrapper'
+                description = 'Production-ready Java JNI wrapper for FAISS vector database'
+                url = 'https://github.com/yourusername/faiss-java'
+
+                licenses {
+                    license {
+                        name = 'MIT License'
+                        url = 'https://opensource.org/licenses/MIT'
+                    }
+                }
+
+                developers {
+                    developer {
+                        id = 'yourusername'
+                        name = 'Your Name'
+                        email = 'your.email@example.com'
+                    }
+                }
+
+                scm {
+                    connection = 'scm:git:git://github.com/yourusername/faiss-java.git'
+                    developerConnection = 'scm:git:ssh://github.com/yourusername/faiss-java.git'
+                    url = 'https://github.com/yourusername/faiss-java'
+                }
+            }
+        }
+    }
+}
+
+// Javadoc configuration
+javadoc {
+    options.encoding = 'UTF-8'
+    options.addStringOption('Xdoclint:none', '-quiet')
+    if (JavaVersion.current().isJava9Compatible()) {
+        options.addBooleanOption('html5', true)
+    }
+}
+
+// Code coverage (optional - requires jacoco plugin)
+// apply plugin: 'jacoco'
+// jacoco {
+//     toolVersion = "0.8.10"
+// }
